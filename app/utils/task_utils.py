@@ -6,21 +6,24 @@ from sqlalchemy.orm import Session
 from app.models.models import SubTask, SubTaskStatus, MainTask, MainTaskStatus
 
 
-def check_and_update_overdue(db: Session, task_id: Optional[int] = None):
+def check_and_update_overdue(db: Session, task_id: Optional[int] = None, auto_commit: bool = True):
     now = datetime.utcnow()
     query = db.query(SubTask).filter(
         SubTask.deadline < now,
-        SubTask.status.notin_([SubTaskStatus.COMPLETED]),
-        SubTask.is_overdue == False
+        SubTask.status.notin_([SubTaskStatus.COMPLETED])
     )
     if task_id:
         query = query.filter(SubTask.main_task_id == task_id)
     overdue_subtasks = query.all()
+    updated = []
     for st in overdue_subtasks:
-        st.is_overdue = True
-        st.status = SubTaskStatus.OVERDUE
-    db.commit()
-    return overdue_subtasks
+        if st.status != SubTaskStatus.OVERDUE or not st.is_overdue:
+            st.is_overdue = True
+            st.status = SubTaskStatus.OVERDUE
+            updated.append(st)
+    if auto_commit and updated:
+        db.commit()
+    return updated
 
 
 def update_main_task_status(db: Session, main_task_id: int):
@@ -35,9 +38,14 @@ def update_main_task_status(db: Session, main_task_id: int):
         st.status in [SubTaskStatus.ASSIGNED, SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]
         for st in sub_tasks
     )
+    status_changed = False
     if all_completed and main_task.status != MainTaskStatus.COMPLETED:
-        pass
+        main_task.status = MainTaskStatus.COMPLETED
+        main_task.completed_at = datetime.utcnow()
+        status_changed = True
     elif any_in_progress and main_task.status == MainTaskStatus.PENDING:
         main_task.status = MainTaskStatus.IN_PROGRESS
+        status_changed = True
+    if status_changed:
         db.commit()
     return main_task

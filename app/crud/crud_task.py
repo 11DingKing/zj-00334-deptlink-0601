@@ -1,5 +1,6 @@
 from datetime import datetime
 from sqlalchemy.orm import Session
+from sqlalchemy import update
 from typing import List, Optional
 
 from app.models.models import (
@@ -87,6 +88,12 @@ def complete_main_task(db: Session, task_id: int, initiator_id: int) -> Optional
         return None
     if main_task.initiator_id != initiator_id:
         return None
+    if main_task.status == MainTaskStatus.COMPLETED:
+        return main_task
+    if main_task.status == MainTaskStatus.CANCELLED:
+        return None
+    if not main_task.sub_tasks:
+        return None
     all_completed = all(st.status == SubTaskStatus.COMPLETED for st in main_task.sub_tasks)
     if not all_completed:
         return None
@@ -122,24 +129,37 @@ def get_subtasks_by_dept(
 
 
 def claim_subtask(db: Session, subtask_id: int, user_id: int, dept_id: int) -> Optional[SubTask]:
-    subtask = get_subtask(db, subtask_id)
+    check_and_update_overdue(db)
+    subtask = db.query(SubTask).filter(SubTask.id == subtask_id).first()
     if not subtask:
+        return None
+    dept = db.query(Department).filter(Department.type == subtask.assigned_dept_type).first()
+    if dept and dept.id != dept_id:
         return None
     if subtask.assigned_department_id and subtask.assigned_department_id != dept_id:
         return None
     if subtask.status not in [SubTaskStatus.UNASSIGNED, SubTaskStatus.ASSIGNED, SubTaskStatus.OVERDUE]:
         return None
-    dept = db.query(Department).filter(Department.type == subtask.assigned_dept_type).first()
-    if dept and dept.id != dept_id:
-        return None
-    subtask.claimed_user_id = user_id
-    subtask.assigned_department_id = dept_id
-    subtask.claimed_at = datetime.utcnow()
-    if subtask.status == SubTaskStatus.OVERDUE:
-        pass
-    else:
-        subtask.status = SubTaskStatus.IN_PROGRESS
+    is_overdue_state = subtask.status == SubTaskStatus.OVERDUE
+    new_status = SubTaskStatus.OVERDUE if is_overdue_state else SubTaskStatus.IN_PROGRESS
+    claimable_statuses = [SubTaskStatus.UNASSIGNED, SubTaskStatus.ASSIGNED, SubTaskStatus.OVERDUE]
+    stmt = (
+        update(SubTask)
+        .where(SubTask.id == subtask_id)
+        .where(SubTask.status.in_(claimable_statuses))
+        .where(SubTask.claimed_user_id.is_(None))
+        .values(
+            claimed_user_id=user_id,
+            assigned_department_id=dept_id,
+            claimed_at=datetime.utcnow(),
+            status=new_status
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    result = db.execute(stmt)
     db.commit()
+    if result.rowcount == 0:
+        return None
     db.refresh(subtask)
     update_main_task_status(db, subtask.main_task_id)
     return subtask
@@ -153,6 +173,7 @@ def add_subtask_progress(db: Session, progress_in: TaskProgressCreate) -> Option
         return None
     if subtask.status not in [SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]:
         return None
+    main_task_id = subtask.main_task_id
     db_progress = TaskProgress(
         sub_task_id=progress_in.sub_task_id,
         operator_id=progress_in.operator_id,
@@ -160,13 +181,28 @@ def add_subtask_progress(db: Session, progress_in: TaskProgressCreate) -> Option
         content=progress_in.content
     )
     db.add(db_progress)
+    db.flush()
     if progress_in.progress_percent >= 100:
-        subtask.status = SubTaskStatus.COMPLETED
-        subtask.completed_at = datetime.utcnow()
-        subtask.is_overdue = False
+        completable_statuses = [SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]
+        stmt = (
+            update(SubTask)
+            .where(SubTask.id == progress_in.sub_task_id)
+            .where(SubTask.status.in_(completable_statuses))
+            .where(SubTask.claimed_user_id == progress_in.operator_id)
+            .values(
+                status=SubTaskStatus.COMPLETED,
+                completed_at=datetime.utcnow(),
+                is_overdue=False
+            )
+            .execution_options(synchronize_session="fetch")
+        )
+        result = db.execute(stmt)
+        if result.rowcount == 0:
+            db.rollback()
+            return None
     db.commit()
     db.refresh(db_progress)
-    update_main_task_status(db, subtask.main_task_id)
+    update_main_task_status(db, main_task_id)
     return db_progress
 
 
@@ -178,10 +214,24 @@ def complete_subtask(db: Session, subtask_id: int, operator_id: int, final_opini
         return None
     if subtask.status not in [SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]:
         return None
-    subtask.status = SubTaskStatus.COMPLETED
-    subtask.completed_at = datetime.utcnow()
-    subtask.final_opinion = final_opinion
-    subtask.is_overdue = False
+    main_task_id = subtask.main_task_id
+    completable_statuses = [SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]
+    stmt = (
+        update(SubTask)
+        .where(SubTask.id == subtask_id)
+        .where(SubTask.status.in_(completable_statuses))
+        .where(SubTask.claimed_user_id == operator_id)
+        .values(
+            status=SubTaskStatus.COMPLETED,
+            completed_at=datetime.utcnow(),
+            final_opinion=final_opinion,
+            is_overdue=False
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    result = db.execute(stmt)
+    if result.rowcount == 0:
+        return None
     db_progress = TaskProgress(
         sub_task_id=subtask_id,
         operator_id=operator_id,
@@ -190,8 +240,8 @@ def complete_subtask(db: Session, subtask_id: int, operator_id: int, final_opini
     )
     db.add(db_progress)
     db.commit()
-    db.refresh(subtask)
-    update_main_task_status(db, subtask.main_task_id)
+    subtask = db.query(SubTask).filter(SubTask.id == subtask_id).first()
+    update_main_task_status(db, main_task_id)
     return subtask
 
 
