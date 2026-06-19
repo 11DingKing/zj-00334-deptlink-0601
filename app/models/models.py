@@ -25,6 +25,12 @@ class SubTaskStatus(str, enum.Enum):
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
     OVERDUE = "overdue"
+    RETURNED = "returned"
+
+
+class TransferType(str, enum.Enum):
+    RETURN = "return"
+    REASSIGN = "reassign"
 
 
 class TaskType(str, enum.Enum):
@@ -101,11 +107,14 @@ class SubTask(Base):
     completed_at = Column(DateTime, nullable=True)
     is_overdue = Column(Boolean, default=False)
     final_opinion = Column(Text, nullable=True)
+    transfer_count = Column(Integer, default=0)
+    return_reason = Column(Text, nullable=True)
 
     main_task = relationship("MainTask", back_populates="sub_tasks")
     assigned_department = relationship("Department", back_populates="assigned_subtasks")
     claimed_user = relationship("User", back_populates="claimed_subtasks")
     progress_records = relationship("TaskProgress", back_populates="sub_task", cascade="all, delete-orphan")
+    transfer_records = relationship("TaskTransfer", back_populates="sub_task", cascade="all, delete-orphan")
 
 
 class TaskProgress(Base):
@@ -137,3 +146,23 @@ class TaskMessage(Base):
     main_task = relationship("MainTask", back_populates="messages")
     sender = relationship("User", back_populates="messages")
     receiver_dept = relationship("Department", foreign_keys=[receiver_dept_id])
+
+
+class TaskTransfer(Base):
+    __tablename__ = "task_transfers"
+
+    id = Column(Integer, primary_key=True, index=True)
+    sub_task_id = Column(Integer, ForeignKey("sub_tasks.id"), nullable=False)
+    main_task_id = Column(Integer, ForeignKey("main_tasks.id"), nullable=False)
+    transfer_type = Column(Enum(TransferType), nullable=False)
+    from_department_id = Column(Integer, ForeignKey("departments.id"), nullable=True)
+    to_department_id = Column(Integer, ForeignKey("departments.id"), nullable=True)
+    operator_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    reason = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    sub_task = relationship("SubTask", back_populates="transfer_records")
+    main_task = relationship("MainTask")
+    from_department = relationship("Department", foreign_keys=[from_department_id])
+    to_department = relationship("Department", foreign_keys=[to_department_id])
+    operator = relationship("User", foreign_keys=[operator_id])

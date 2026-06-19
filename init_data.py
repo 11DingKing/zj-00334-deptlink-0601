@@ -7,7 +7,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.core.database import SessionLocal, Base, engine
 from app.models.models import (
     Department, DepartmentType, User, MainTask, SubTask,
-    MainTaskStatus, SubTaskStatus, TaskType, TaskProgress, TaskMessage
+    MainTaskStatus, SubTaskStatus, TaskType, TaskProgress, TaskMessage,
+    TaskTransfer, TransferType
 )
 
 
@@ -304,12 +305,108 @@ def init_database():
         )
         db.add_all([st4_1, st4_2])
 
+        task5 = MainTask(
+            title="老旧小区周边道路设施综合整治",
+            description="多个老旧小区周边道路设施破损严重，需多部门联合整治。包含已转办演示场景。",
+            task_type=TaskType.OTHER,
+            location="城东区各老旧小区周边",
+            initiator_id=user_map["jg"].id,
+            initiator_dept_id=dept_map["traffic_police"].id,
+            status=MainTaskStatus.IN_PROGRESS,
+            deadline=now + timedelta(days=60),
+            created_at=now - timedelta(days=5)
+        )
+        db.add(task5)
+        db.flush()
+
+        st5_1 = SubTask(
+            main_task_id=task5.id,
+            title="人行道破损修复",
+            description="修复各小区周边破损人行道约800平方米。",
+            assigned_dept_type=DepartmentType.HOUSING,
+            assigned_department_id=dept_map["housing"].id,
+            deadline=now + timedelta(days=40),
+            status=SubTaskStatus.IN_PROGRESS,
+            claimed_user_id=user_map["zj"].id,
+            claimed_at=now - timedelta(days=3),
+            created_at=now - timedelta(days=5),
+            transfer_count=0
+        )
+        st5_2 = SubTask(
+            main_task_id=task5.id,
+            title="小区出入口交通标识完善",
+            description="在各小区出入口增设警示标志、减速带等交通设施。",
+            assigned_dept_type=DepartmentType.TRAFFIC_POLICE,
+            assigned_department_id=dept_map["traffic_police"].id,
+            deadline=now + timedelta(days=30),
+            status=SubTaskStatus.RETURNED,
+            return_reason="此事应由住建部门负责，交通设施安装属住建部门职责范围。经核实，该小区出入口减速带为人行道附属设施，建议转住建部门办理。",
+            created_at=now - timedelta(days=5),
+            transfer_count=2,
+            claimed_user_id=None,
+            claimed_at=None
+        )
+        st5_3 = SubTask(
+            main_task_id=task5.id,
+            title="整治经费保障",
+            description="落实综合整治专项经费约80万元。",
+            assigned_dept_type=DepartmentType.FINANCE,
+            assigned_department_id=dept_map["finance"].id,
+            deadline=now + timedelta(days=20),
+            status=SubTaskStatus.ASSIGNED,
+            created_at=now - timedelta(days=5),
+            transfer_count=0
+        )
+        db.add_all([st5_1, st5_2, st5_3])
+        db.flush()
+
+        db.add_all([
+            TaskTransfer(
+                sub_task_id=st5_2.id,
+                main_task_id=task5.id,
+                transfer_type=TransferType.REASSIGN,
+                from_department_id=dept_map["finance"].id,
+                to_department_id=dept_map["traffic_police"].id,
+                operator_id=user_map["jg"].id,
+                reason="初步误判为经费问题，实际为交通设施安装任务，重新指派交管部门。",
+                created_at=now - timedelta(days=4)
+            ),
+            TaskTransfer(
+                sub_task_id=st5_2.id,
+                main_task_id=task5.id,
+                transfer_type=TransferType.RETURN,
+                from_department_id=dept_map["traffic_police"].id,
+                to_department_id=dept_map["traffic_police"].id,
+                operator_id=user_map["jg"].id,
+                reason="此事应由住建部门负责，交通设施安装属住建部门职责范围。经核实，该小区出入口减速带为人行道附属设施，建议转住建部门办理。",
+                created_at=now - timedelta(days=1)
+            )
+        ])
+
+        db.add(TaskMessage(
+            main_task_id=task5.id,
+            sub_task_id=st5_2.id,
+            sender_id=user_map["jg"].id,
+            receiver_dept_id=dept_map["traffic_police"].id,
+            content="子任务「小区出入口交通标识完善」已退回主办方，退回理由：此事应由住建部门负责，交通设施安装属住建部门职责范围。经核实，该小区出入口减速带为人行道附属设施，建议转住建部门办理。",
+            created_at=now - timedelta(days=1)
+        ))
+
+        db.add(TaskProgress(
+            sub_task_id=st5_1.id,
+            operator_id=user_map["zj"].id,
+            progress_percent=25,
+            content="已完成3个小区的人行道破损排查，正在制定修复方案。",
+            created_at=now - timedelta(days=2)
+        ))
+
         db.commit()
 
         total_main = db.query(MainTask).count()
         total_sub = db.query(SubTask).count()
         total_msg = db.query(TaskMessage).count()
         total_prog = db.query(TaskProgress).count()
+        total_transfers = db.query(TaskTransfer).count()
 
         print("=" * 60)
         print("数据库初始化完成！")
@@ -319,6 +416,7 @@ def init_database():
         print(f"  协办子任务: {total_sub} 件")
         print(f"  进展记录: {total_prog} 条")
         print(f"  部门间留言: {total_msg} 条")
+        print(f"  转办记录: {total_transfers} 条")
         print("=" * 60)
         print("\n可登录用户：")
         print(f"  交管：张警官 (jg_zhang) / 李警官 (jg_li)")
@@ -329,6 +427,12 @@ def init_database():
         print("  2. 【待流转】解放北路5处路口交通设施升级 — 含3条子任务（部分待认领）")
         print("  3. 【已办结】滨江大道道路路面维修工程 — 含3条已办结子任务（用于统计）")
         print("  4. 【超期催办】环城路紧急坑槽修补 — 含1条超期标红子任务")
+        print("  5. 【转办演示】老旧小区周边道路设施综合整治 — 含退回转办场景、2条转办记录")
+        print("\n新增功能接口：")
+        print("  - 协办方退回：POST /tasks/subtasks/{subtask_id}/return")
+        print("  - 主办方转办：POST /tasks/subtasks/{subtask_id}/reassign")
+        print("  - 流转轨迹：GET /tasks/subtasks/{subtask_id}/transfers")
+        print("  - 进度看板：GET /tasks/{task_id}/progress-board")
         print("\n启动服务命令：uvicorn app.main:app --reload --port 8000")
         print("API文档地址：http://localhost:8000/docs")
         print("=" * 60)

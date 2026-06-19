@@ -3,14 +3,15 @@ from sqlalchemy.orm import Session
 from typing import List, Optional
 
 from app.core.database import get_db
-from app.models.models import MainTaskStatus
+from app.models.models import MainTaskStatus, SubTaskStatus
 from app.schemas.schemas import (
     MainTask, MainTaskCreate, MainTaskDetail, CompleteMainTaskRequest,
     SubTask, SubTaskDetail, ClaimSubTaskRequest, SubTaskProgressRequest,
     CompleteSubTaskRequest, TaskProgress, TaskProgressCreate,
-    TaskMessage, TaskMessageCreate
+    TaskMessage, TaskMessageCreate, TaskTransfer,
+    ReturnSubTaskRequest, ReassignSubTaskRequest, MainTaskProgressBoard
 )
-from app.crud import crud_task, crud_user
+from app.crud import crud_task, crud_user, crud_department
 
 router = APIRouter(prefix="/tasks", tags=["任务管理"])
 
@@ -170,3 +171,60 @@ def mark_message_read(message_id: int, db: Session = Depends(get_db)):
     if not msg:
         raise HTTPException(status_code=404, detail="留言不存在")
     return msg
+
+
+@router.post("/subtasks/{subtask_id}/return", response_model=SubTask, summary="协办方退回到主办方")
+def return_subtask(
+    subtask_id: int,
+    req: ReturnSubTaskRequest,
+    db: Session = Depends(get_db)
+):
+    user = crud_user.get_user(db, req.user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    subtask = crud_task.return_subtask(db, subtask_id, req.user_id, user.department_id, req.reason)
+    if not subtask:
+        raise HTTPException(
+            status_code=400,
+            detail="退回失败：子任务不存在、非认领人操作或状态不允许退回"
+        )
+    return subtask
+
+
+@router.post("/subtasks/{subtask_id}/reassign", response_model=SubTask, summary="主办方重新指派子任务")
+def reassign_subtask(
+    subtask_id: int,
+    req: ReassignSubTaskRequest,
+    db: Session = Depends(get_db)
+):
+    initiator = crud_user.get_user(db, req.initiator_id)
+    if not initiator:
+        raise HTTPException(status_code=404, detail="发起人不存在")
+    dept = crud_department.get_department(db, req.to_department_id)
+    if not dept:
+        raise HTTPException(status_code=404, detail="目标部门不存在")
+    subtask = crud_task.reassign_subtask(
+        db, subtask_id, req.initiator_id, req.to_department_id, req.reason
+    )
+    if not subtask:
+        raise HTTPException(
+            status_code=400,
+            detail="转办失败：子任务不存在、非主办方操作或状态不允许转办"
+        )
+    return subtask
+
+
+@router.get("/subtasks/{subtask_id}/transfers", response_model=List[TaskTransfer], summary="获取子任务流转轨迹")
+def get_subtask_transfers(subtask_id: int, db: Session = Depends(get_db)):
+    subtask = crud_task.get_subtask(db, subtask_id)
+    if not subtask:
+        raise HTTPException(status_code=404, detail="子任务不存在")
+    return crud_task.get_subtask_transfers(db, subtask_id)
+
+
+@router.get("/{task_id}/progress-board", response_model=MainTaskProgressBoard, summary="获取主任务进度看板")
+def get_main_task_progress_board(task_id: int, db: Session = Depends(get_db)):
+    board = crud_task.get_main_task_progress_board(db, task_id)
+    if not board:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return board

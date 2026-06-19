@@ -64,6 +64,8 @@ class SubTask(SubTaskBase):
     claimed_user: Optional[User] = None
     is_overdue: bool = False
     final_opinion: Optional[str] = None
+    transfer_count: int = 0
+    return_reason: Optional[str] = None
     created_at: datetime
     claimed_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
@@ -74,6 +76,7 @@ class SubTask(SubTaskBase):
 
 class SubTaskDetail(SubTask):
     progress_records: List["TaskProgress"] = []
+    transfer_records: List["TaskTransfer"] = []
 
 
 class TaskProgressBase(BaseModel):
@@ -203,6 +206,65 @@ class OverallStatistics(BaseModel):
     overdue_tasks: int
     total_sub_tasks: int
     avg_flow_duration_hours: float
+
+
+class TaskTransferBase(BaseModel):
+    sub_task_id: int
+    transfer_type: str
+    reason: str
+
+
+class TaskTransferCreate(TaskTransferBase):
+    main_task_id: int
+    operator_id: int
+    from_department_id: Optional[int] = None
+    to_department_id: Optional[int] = None
+
+
+class TaskTransfer(TaskTransferBase):
+    id: int
+    main_task_id: int
+    operator_id: int
+    operator: Optional[User] = None
+    from_department_id: Optional[int] = None
+    from_department: Optional[Department] = None
+    to_department_id: Optional[int] = None
+    to_department: Optional[Department] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ReturnSubTaskRequest(BaseModel):
+    user_id: int
+    reason: str
+
+
+class ReassignSubTaskRequest(BaseModel):
+    initiator_id: int
+    to_department_id: int
+    reason: str
+
+
+class SubTaskProgressItem(BaseModel):
+    sub_task_id: int
+    sub_task_title: str
+    department_id: Optional[int] = None
+    department_name: Optional[str] = None
+    status: str
+    progress_percent: int
+
+
+class MainTaskProgressBoard(BaseModel):
+    main_task_id: int
+    main_task_title: str
+    total_subtasks: int
+    completed_subtasks: int
+    in_progress_subtasks: int
+    pending_subtasks: int
+    overall_progress_percent: float
+    subtask_progress_list: List[SubTaskProgressItem]
 
 
 SubTaskDetail.model_rebuild()

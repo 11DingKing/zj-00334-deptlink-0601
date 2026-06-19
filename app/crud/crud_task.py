@@ -1,15 +1,17 @@
 from datetime import datetime
 from sqlalchemy.orm import Session
 from sqlalchemy import update
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 
 from app.models.models import (
     MainTask, SubTask, MainTaskStatus, SubTaskStatus,
-    TaskProgress, TaskMessage, DepartmentType, Department
+    TaskProgress, TaskMessage, DepartmentType, Department,
+    TaskTransfer, TransferType, User
 )
 from app.schemas.schemas import (
     MainTaskCreate, SubTaskCreate, TaskProgressCreate,
-    TaskMessageCreate
+    TaskMessageCreate, TaskTransferCreate,
+    MainTaskProgressBoard, SubTaskProgressItem
 )
 from app.utils.task_utils import check_and_update_overdue, update_main_task_status
 
@@ -276,3 +278,210 @@ def mark_message_read(db: Session, message_id: int) -> Optional[TaskMessage]:
     db.commit()
     db.refresh(msg)
     return msg
+
+
+def return_subtask(db: Session, subtask_id: int, user_id: int, dept_id: int, reason: str) -> Optional[SubTask]:
+    check_and_update_overdue(db)
+    subtask = db.query(SubTask).filter(SubTask.id == subtask_id).first()
+    if not subtask:
+        return None
+    if subtask.claimed_user_id != user_id:
+        return None
+    if subtask.assigned_department_id != dept_id:
+        return None
+    if subtask.status not in [SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]:
+        return None
+    main_task = db.query(MainTask).filter(MainTask.id == subtask.main_task_id).first()
+    if not main_task:
+        return None
+
+    returnable_statuses = [SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]
+    stmt = (
+        update(SubTask)
+        .where(SubTask.id == subtask_id)
+        .where(SubTask.status.in_(returnable_statuses))
+        .where(SubTask.claimed_user_id == user_id)
+        .values(
+            status=SubTaskStatus.RETURNED,
+            claimed_user_id=None,
+            claimed_at=None,
+            return_reason=reason,
+            transfer_count=SubTask.transfer_count + 1
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    result = db.execute(stmt)
+    if result.rowcount == 0:
+        return None
+
+    transfer = TaskTransfer(
+        sub_task_id=subtask_id,
+        main_task_id=subtask.main_task_id,
+        transfer_type=TransferType.RETURN,
+        from_department_id=dept_id,
+        to_department_id=main_task.initiator_dept_id,
+        operator_id=user_id,
+        reason=reason
+    )
+    db.add(transfer)
+
+    msg_content = f"子任务「{subtask.title}」已被退回，退回理由：{reason}"
+    task_msg = TaskMessage(
+        main_task_id=subtask.main_task_id,
+        sub_task_id=subtask_id,
+        sender_id=user_id,
+        receiver_dept_id=main_task.initiator_dept_id,
+        content=msg_content
+    )
+    db.add(task_msg)
+
+    db.commit()
+    db.refresh(subtask)
+    update_main_task_status(db, subtask.main_task_id)
+    return subtask
+
+
+def reassign_subtask(db: Session, subtask_id: int, initiator_id: int, to_department_id: int, reason: str) -> Optional[SubTask]:
+    check_and_update_overdue(db)
+    subtask = db.query(SubTask).filter(SubTask.id == subtask_id).first()
+    if not subtask:
+        return None
+    main_task = db.query(MainTask).filter(MainTask.id == subtask.main_task_id).first()
+    if not main_task or main_task.initiator_id != initiator_id:
+        return None
+    if subtask.status not in [SubTaskStatus.RETURNED, SubTaskStatus.UNASSIGNED, SubTaskStatus.ASSIGNED]:
+        return None
+    to_dept = db.query(Department).filter(Department.id == to_department_id).first()
+    if not to_dept:
+        return None
+
+    reassignable_statuses = [SubTaskStatus.RETURNED, SubTaskStatus.UNASSIGNED, SubTaskStatus.ASSIGNED]
+    stmt = (
+        update(SubTask)
+        .where(SubTask.id == subtask_id)
+        .where(SubTask.status.in_(reassignable_statuses))
+        .values(
+            status=SubTaskStatus.ASSIGNED,
+            assigned_department_id=to_department_id,
+            assigned_dept_type=to_dept.type,
+            claimed_user_id=None,
+            claimed_at=None,
+            return_reason=None,
+            transfer_count=SubTask.transfer_count + 1
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    result = db.execute(stmt)
+    if result.rowcount == 0:
+        return None
+
+    from_dept_id = subtask.assigned_department_id or main_task.initiator_dept_id
+    transfer = TaskTransfer(
+        sub_task_id=subtask_id,
+        main_task_id=subtask.main_task_id,
+        transfer_type=TransferType.REASSIGN,
+        from_department_id=from_dept_id,
+        to_department_id=to_department_id,
+        operator_id=initiator_id,
+        reason=reason
+    )
+    db.add(transfer)
+
+    msg_content = f"子任务「{subtask.title}」已被重新指派至贵部门，指派说明：{reason}"
+    task_msg = TaskMessage(
+        main_task_id=subtask.main_task_id,
+        sub_task_id=subtask_id,
+        sender_id=initiator_id,
+        receiver_dept_id=to_department_id,
+        content=msg_content
+    )
+    db.add(task_msg)
+
+    db.commit()
+    db.refresh(subtask)
+    update_main_task_status(db, subtask.main_task_id)
+    return subtask
+
+
+def get_subtask_transfers(db: Session, subtask_id: int) -> List[TaskTransfer]:
+    return db.query(TaskTransfer).filter(
+        TaskTransfer.sub_task_id == subtask_id
+    ).order_by(TaskTransfer.created_at.asc()).all()
+
+
+def get_main_task_progress_board(db: Session, task_id: int) -> Optional[MainTaskProgressBoard]:
+    check_and_update_overdue(db, task_id)
+    main_task = db.query(MainTask).filter(MainTask.id == task_id).first()
+    if not main_task:
+        return None
+
+    sub_tasks = main_task.sub_tasks
+    total = len(sub_tasks)
+    if total == 0:
+        return MainTaskProgressBoard(
+            main_task_id=task_id,
+            main_task_title=main_task.title,
+            total_subtasks=0,
+            completed_subtasks=0,
+            in_progress_subtasks=0,
+            pending_subtasks=0,
+            overall_progress_percent=0.0,
+            subtask_progress_list=[]
+        )
+
+    completed = 0
+    in_progress = 0
+    pending = 0
+    total_progress = 0
+    subtask_progress_list = []
+
+    for st in sub_tasks:
+        latest_progress = db.query(TaskProgress).filter(
+            TaskProgress.sub_task_id == st.id
+        ).order_by(TaskProgress.created_at.desc()).first()
+
+        progress_percent = 0
+        if st.status == SubTaskStatus.COMPLETED:
+            progress_percent = 100
+            completed += 1
+        elif latest_progress:
+            progress_percent = latest_progress.progress_percent
+            if st.status in [SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]:
+                in_progress += 1
+            else:
+                pending += 1
+        elif st.status in [SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]:
+            progress_percent = 0
+            in_progress += 1
+        else:
+            pending += 1
+
+        total_progress += progress_percent
+
+        dept_name = None
+        dept_id = None
+        if st.assigned_department:
+            dept_name = st.assigned_department.name
+            dept_id = st.assigned_department.id
+
+        subtask_progress_list.append(SubTaskProgressItem(
+            sub_task_id=st.id,
+            sub_task_title=st.title,
+            department_id=dept_id,
+            department_name=dept_name,
+            status=st.status.value if hasattr(st.status, 'value') else str(st.status),
+            progress_percent=progress_percent
+        ))
+
+    overall_progress = round((total_progress / total), 2)
+
+    return MainTaskProgressBoard(
+        main_task_id=task_id,
+        main_task_title=main_task.title,
+        total_subtasks=total,
+        completed_subtasks=completed,
+        in_progress_subtasks=in_progress,
+        pending_subtasks=pending,
+        overall_progress_percent=overall_progress,
+        subtask_progress_list=subtask_progress_list
+    )

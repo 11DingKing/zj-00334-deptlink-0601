@@ -10,7 +10,7 @@ def check_and_update_overdue(db: Session, task_id: Optional[int] = None, auto_co
     now = datetime.utcnow()
     query = db.query(SubTask).filter(
         SubTask.deadline < now,
-        SubTask.status.notin_([SubTaskStatus.COMPLETED])
+        SubTask.status.notin_([SubTaskStatus.COMPLETED, SubTaskStatus.RETURNED])
     )
     if task_id:
         query = query.filter(SubTask.main_task_id == task_id)
@@ -38,6 +38,7 @@ def update_main_task_status(db: Session, main_task_id: int):
         st.status in [SubTaskStatus.ASSIGNED, SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]
         for st in sub_tasks
     )
+    any_returned = any(st.status == SubTaskStatus.RETURNED for st in sub_tasks)
     status_changed = False
     if all_completed and main_task.status != MainTaskStatus.COMPLETED:
         main_task.status = MainTaskStatus.COMPLETED
@@ -45,6 +46,10 @@ def update_main_task_status(db: Session, main_task_id: int):
         status_changed = True
     elif any_in_progress and main_task.status == MainTaskStatus.PENDING:
         main_task.status = MainTaskStatus.IN_PROGRESS
+        status_changed = True
+    elif any_returned and main_task.status == MainTaskStatus.COMPLETED:
+        main_task.status = MainTaskStatus.IN_PROGRESS
+        main_task.completed_at = None
         status_changed = True
     if status_changed:
         db.commit()
