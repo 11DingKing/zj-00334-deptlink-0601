@@ -1,11 +1,10 @@
-from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
-from sqlalchemy import func, and_
+from sqlalchemy import func
 from typing import List, Dict, Any
 
 from app.models.models import (
     MainTask, SubTask, Department, MainTaskStatus,
-    SubTaskStatus, TaskType, DepartmentType
+    SubTaskStatus, TaskType, TaskTransfer, TransferType
 )
 from app.utils.task_utils import check_and_update_overdue
 
@@ -45,10 +44,10 @@ def get_overall_statistics(db: Session) -> Dict[str, Any]:
     total_sub = db.query(func.count(SubTask.id)).scalar()
 
     durations = db.query(
-        func.julianday(MainTask.completed_at) - func.julianday(MainTask.created_at)
+        func.julianday(SubTask.completed_at) - func.julianday(SubTask.created_at)
     ).filter(
-        MainTask.status == MainTaskStatus.COMPLETED,
-        MainTask.completed_at.isnot(None)
+        SubTask.status == SubTaskStatus.COMPLETED,
+        SubTask.completed_at.isnot(None)
     ).all()
 
     avg_hours = 0.0
@@ -71,31 +70,51 @@ def get_dept_statistics(db: Session) -> List[Dict[str, Any]]:
     depts = db.query(Department).all()
     result = []
 
+    reassigned_final_dept = {}
+    reassign_transfers = db.query(TaskTransfer).filter(
+        TaskTransfer.transfer_type == TransferType.REASSIGN
+    ).order_by(TaskTransfer.created_at.desc()).all()
+    seen = set()
+    for t in reassign_transfers:
+        if t.sub_task_id not in seen:
+            reassigned_final_dept[t.sub_task_id] = t.to_department_id
+            seen.add(t.sub_task_id)
+
     for dept in depts:
         subtasks = db.query(SubTask).filter(
-            SubTask.assigned_department_id == dept.id
+            SubTask.assigned_department_id == dept.id,
+            SubTask.status != SubTaskStatus.RETURNED
         ).all()
 
-        total = len(subtasks)
+        effective_subtasks = []
+        for st in subtasks:
+            if st.id in reassigned_final_dept:
+                if reassigned_final_dept[st.id] == dept.id:
+                    effective_subtasks.append(st)
+            else:
+                effective_subtasks.append(st)
+
+        total = len(effective_subtasks)
         completed_on_time = sum(
-            1 for st in subtasks
+            1 for st in effective_subtasks
             if st.status == SubTaskStatus.COMPLETED
             and st.completed_at
             and st.completed_at <= st.deadline
         )
         completed_overdue = sum(
-            1 for st in subtasks
+            1 for st in effective_subtasks
             if st.status == SubTaskStatus.COMPLETED
             and (st.is_overdue or (st.completed_at and st.completed_at > st.deadline))
         )
         in_progress_count = sum(
-            1 for st in subtasks
+            1 for st in effective_subtasks
             if st.status in [SubTaskStatus.ASSIGNED, SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]
         )
 
+        completed_total = completed_on_time + completed_overdue
         on_time_rate = 0.0
-        if total > 0:
-            on_time_rate = round((completed_on_time / total) * 100, 2)
+        if completed_total > 0:
+            on_time_rate = round((completed_on_time / completed_total) * 100, 2)
 
         result.append({
             "department_id": dept.id,
@@ -114,21 +133,26 @@ def get_dept_statistics(db: Session) -> List[Dict[str, Any]]:
 def get_task_type_statistics(db: Session) -> List[Dict[str, Any]]:
     result = []
     for tt in TaskType:
-        total = db.query(func.count(MainTask.id)).filter(
-            MainTask.task_type == tt
-        ).scalar() or 0
-        completed = db.query(func.count(MainTask.id)).filter(
+        subtasks = db.query(SubTask).join(
+            MainTask, SubTask.main_task_id == MainTask.id
+        ).filter(
             MainTask.task_type == tt,
-            MainTask.status == MainTaskStatus.COMPLETED
-        ).scalar() or 0
-        in_progress = db.query(func.count(MainTask.id)).filter(
-            MainTask.task_type == tt,
-            MainTask.status.in_([MainTaskStatus.PENDING, MainTaskStatus.IN_PROGRESS])
-        ).scalar() or 0
+            SubTask.status != SubTaskStatus.RETURNED
+        ).all()
+
+        total = len(subtasks)
+        completed = sum(
+            1 for st in subtasks
+            if st.status == SubTaskStatus.COMPLETED
+        )
+        in_progress = sum(
+            1 for st in subtasks
+            if st.status in [SubTaskStatus.ASSIGNED, SubTaskStatus.IN_PROGRESS, SubTaskStatus.OVERDUE]
+        )
 
         completion_rate = 0.0
-        if total > 0:
-            completion_rate = round((completed / total) * 100, 2)
+        if completed > 0:
+            completion_rate = round((completed / total) * 100, 2) if total > 0 else 0.0
 
         result.append({
             "task_type": tt.value,
@@ -146,11 +170,13 @@ def get_flow_duration_statistics(db: Session) -> List[Dict[str, Any]]:
     result = []
     for tt in TaskType:
         durations = db.query(
-            func.julianday(MainTask.completed_at) - func.julianday(MainTask.created_at)
+            func.julianday(SubTask.completed_at) - func.julianday(SubTask.created_at)
+        ).join(
+            MainTask, SubTask.main_task_id == MainTask.id
         ).filter(
             MainTask.task_type == tt,
-            MainTask.status == MainTaskStatus.COMPLETED,
-            MainTask.completed_at.isnot(None)
+            SubTask.status == SubTaskStatus.COMPLETED,
+            SubTask.completed_at.isnot(None)
         ).all()
 
         hours_list = [d[0] * 24 for d in durations if d[0] is not None]
